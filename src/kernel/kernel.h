@@ -179,6 +179,29 @@ static inline void spin_unlock_irq(spinlock l, u64 flags)
     irq_restore(flags);
 }
 
+/* For a lock whose holder can end up parked in a TLB flush rendezvous. Waiting for one of those
+ * with interrupts off is a deadlock: the flush IPI never arrives, so this processor never joins,
+ * so the rendezvous never ends, so its holder never lets go. The wait does the flush work itself. */
+static inline u64 spin_lock_irq_flush(spinlock l)
+{
+    u64 flags = irq_disable_save();
+    volatile u64 *p = (volatile u64 *)&l->w;
+#ifdef LOCK_STATS
+    u64 spins = 0;
+#endif
+    while (*p || !compare_and_swap_64(&l->w, 0, 1)) {
+#ifdef LOCK_STATS
+        spins++;
+#endif
+        page_invalidate_flush();
+        kern_pause();
+    }
+#ifdef LOCK_STATS
+    LOCKSTATS_RECORD_LOCK(l->s, true, spins, 0);
+#endif
+    return flags;
+}
+
 static inline u64 spin_wlock_irq(rw_spinlock l)
 {
     u64 flags = irq_disable_save();
@@ -255,6 +278,11 @@ static inline __attribute__((always_inline)) context get_current_context(cpuinfo
 static inline __attribute__((always_inline)) void set_current_context(cpuinfo ci, context c)
 {
     ci->m.current_context = c;
+}
+
+static inline context current_context(void)
+{
+    return get_current_context(current_cpu());
 }
 
 static inline boolean in_interrupt(void)
@@ -458,6 +486,11 @@ static inline boolean context_err_is_set(context ctx)
 static inline void context_clear_err(context ctx)
 {
     ((kernel_context)ctx)->err_frame[ERR_FRAME_FULL] = 0;
+}
+
+static inline void page_fault(void)
+{
+    *((u64 *)0xfffffffffffffff8ull) = 0;
 }
 
 static inline void use_fault_handler(fault_handler h)

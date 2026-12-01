@@ -297,13 +297,14 @@ typedef struct pending_fault {
         PENDING_FAULT_FILEBACKED,
         PENDING_FAULT_CUSTOM,
     } type;
-    void *page_kvirt;
+    range page_kvirt;    /* kernel virtual range of the memory the fault is waiting for */
     union {
         struct {
         } anonymous;
         struct {
             pagecache_node pn;
             u64 node_offset;
+            u64 size;   /* preferred size of the memory to get from the page cache */
             closure_struct(pagecache_page_handler, demand_file_page);
             boolean private_page;
         } filebacked;
@@ -517,6 +518,7 @@ struct syscall;
 typedef struct process {
     unix_heaps        uh;       /* non-thread-specific */
     int               pid;
+    u32               uid, gid;
     void             *brk;
     u64               heap_base;
     u64               vdso_base;
@@ -741,23 +743,11 @@ boolean fault_in_user_memory(const void *buf, bytes length, boolean writable);
 
 void mmap_process_init(process p, tuple root);
 
-/* This "validation" is just a simple limit check right now, but this
-   could optionally expand to do more rigorous validation (e.g. vmap
-   lookup or page table walk). We may also want to place attributes on
-   user pointer arguments for use with a static analysis tool like
-   Sparse. */
-
-static inline boolean validate_user_memory(const void *p, bytes length, boolean write)
+static inline boolean memory_is_user(const void *p, bytes length)
 {
     u64 v = u64_from_pointer(p);
 
-    if (v < MIN(PAGESIZE, current->p->mmap_min_addr))
-        return false;
-
-    if (length >= USER_LIMIT)
-        return false;
-
-    return v < USER_LIMIT - length;
+    return (v < USER_LIMIT) && (length <= USER_LIMIT) && (v + length <= USER_LIMIT);
 }
 
 static inline u64 grow_and_validate_stack(thread t, u64 sp, u64 size)
@@ -840,10 +830,11 @@ boolean unix_timers_init(unix_heaps uh);
 
 #define sysreturn_from_pointer(__x) ((s64)u64_from_pointer(__x));
 
-#define vmap_lock(p) u64 _savedflags = spin_lock_irq(&(p)->vmap_lock)
+#define vmap_lock(p) u64 _savedflags = spin_lock_irq_flush(&(p)->vmap_lock)
 #define vmap_unlock(p) spin_unlock_irq(&(p)->vmap_lock, _savedflags)
 
 extern sysreturn syscall_ignore();
+sysreturn getgid();
 status do_demand_page(process p, context ctx, u64 vaddr, vmap vm, boolean *done);
 void demand_page_done(context ctx, u64 vaddr, status s);
 vmap vmap_from_vaddr(process p, u64 vaddr);
@@ -1045,13 +1036,10 @@ void fpreg_copy_out(void *b, thread t);
 
 void syscall_debug(context f);
 
-boolean validate_iovec(struct iovec *iov, u64 len, boolean write);
-
 static inline boolean validate_user_string(const char *name)
 {
     u64 a = u64_from_pointer(name);
-    while (validate_user_memory(pointer_from_u64(a & ~PAGEMASK),
-                                PAGESIZE, false)) {
+    while (memory_is_user(pointer_from_u64(a & ~PAGEMASK), PAGESIZE)) {
         u64 lim = (a & ~PAGEMASK) + PAGESIZE;
         while (a < lim) {
             if (*(u8*)pointer_from_u64(a++) == '\0')
@@ -1079,35 +1067,19 @@ static inline boolean fault_in_user_string(const char *name, sstring *res)
     return false;
 }
 
-static inline boolean iov_to_sg(sg_list sg, struct iovec *iov, int iovlen)
+static inline void iov_to_buf(void *buf, u64 buflen, struct iovec *iov, int iovlen)
 {
     for (int i = 0; i < iovlen; i++) {
-        u64 len = iov[i].iov_len;
-        u64 offset = 0;
-        while (len > 0) {
-            u64 buf_len = MIN(len, U32_MAX & ~PAGEMASK);
-            sg_buf sgb = sg_list_tail_add(sg, buf_len);
-            if (sgb == INVALID_ADDRESS)
-                return false;
-            sgb->buf = iov[i].iov_base + offset;
-            sgb->size = buf_len;
-            sgb->offset = 0;
-            sgb->refcount = 0;
-            len -= buf_len;
-            offset += buf_len;
-        }
-    }
-    return true;
-}
-
-static inline void iov_to_buf(void *buf, struct iovec *iov, int iovlen)
-{
-    for (int i = 0; i < iovlen; i++) {
+        void *base = iov[i].iov_base;
         u64 len = iov[i].iov_len;
         if (len == 0)
             continue;
-        runtime_memcpy(buf, iov[i].iov_base, len);
+        if (!memory_is_user(base, len))
+            page_fault();
+        len = MIN(len, buflen);
+        runtime_memcpy(buf, base, len);
         buf += len;
+        buflen -= len;
     }
 }
 

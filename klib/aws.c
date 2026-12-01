@@ -1,7 +1,7 @@
 #include <kernel.h>
 #include <aws.h>
-#include <http.h>
 #include <lwip.h>
+#include <net_utils.h>
 
 #define _RUNTIME_H_ /* guard against double inclusion of runtime.h */
 #include <mbedtls/md.h>
@@ -45,7 +45,7 @@ closure_function(5, 1, boolean, aws_metadata_in,
                 msg_err("%s: failed to allocate value handler", func_ss);
                 goto error;
             }
-            bound(parser) = allocate_http_parser(h, vh);
+            bound(parser) = allocate_http_parser(h, false, vh);
             if (bound(parser) == INVALID_ADDRESS) {
                 msg_err("%s: failed to allocate HTTP parser", func_ss);
                 deallocate_closure(vh);
@@ -288,6 +288,25 @@ static boolean aws_headers_sort(heap h, tuple req, binding_handler handler)
     return result;
 }
 
+static boolean aws_query_encode(buffer dest, char *src, bytes len)
+{
+    bytes start = 0;
+    for (bytes i = 0; i <= len; i++) {
+        if (i == len || src[i] == '&' || src[i] == '=') {
+            if (i > start) {
+                if (!net_uri_encode(dest, src + start, i - start))
+                    return false;
+            }
+            if (i < len) {
+                if (!buffer_write_byte(dest, src[i]))
+                    return false;
+            }
+            start = i + 1;
+        }
+    }
+    return true;
+}
+
 /* creates a canonical request */
 static buffer aws_create_can_req(heap h, sstring method, tuple req, buffer body)
 {
@@ -307,7 +326,7 @@ static buffer aws_create_can_req(heap h, sstring method, tuple req, buffer body)
         goto error;
     push_u8(can_req, '\n');
     if ((uri_end < buffer_length(url)) &&
-        !buffer_write(can_req, buffer_ref(url, uri_end + 1), buffer_length(url) - uri_end - 1))
+        !aws_query_encode(can_req, buffer_ref(url, uri_end + 1), buffer_length(url) - uri_end - 1))
         goto error;
     push_u8(can_req, '\n');
     if (!aws_headers_sort(h, req, stack_closure(aws_header_add, can_req, false)))
@@ -319,12 +338,18 @@ static buffer aws_create_can_req(heap h, sstring method, tuple req, buffer body)
     /* Replace the last ';' character from the signed header list with a newline. */
     *(char *)buffer_ref(can_req, buffer_length(can_req) - 1) = '\n';
 
-    u8 sha[32];
-    if (mbedtls_sha256_ret(body ? buffer_ref(body, 0) : 0, body ? buffer_length(body) : 0,
-                           sha, 0) < 0)
-        goto error;
-    for (int i = 0; i < sizeof(sha); i++)
-        print_byte(can_req, sha[i]);
+    buffer content_hash = get(req, sym(x-amz-content-sha256));
+    if (content_hash) {
+        if (!push_buffer(can_req, content_hash))
+            goto error;
+    } else {
+        u8 sha[32];
+        if (mbedtls_sha256_ret(body ? buffer_ref(body, 0) : 0, body ? buffer_length(body) : 0,
+                               sha, 0) < 0)
+            goto error;
+        for (int i = 0; i < sizeof(sha); i++)
+            print_byte(can_req, sha[i]);
+    }
     return can_req;
   error:
     deallocate_buffer(can_req);
@@ -386,6 +411,11 @@ void aws_req_set_date(tuple req, buffer b)
     bprintf(b, "%d%02d%02dT%02d%02d%02dZ", 1900 + tm.tm_year, 1 + tm.tm_mon, tm.tm_mday,
             tm.tm_hour, tm.tm_min, tm.tm_sec);
     set(req, sym(x-amz-date), b);
+}
+
+buffer aws_req_get_date(tuple req)
+{
+    return get_string(req, sym(x-amz-date));
 }
 
 buffer aws_req_sign(heap h, sstring region, sstring service, sstring method,

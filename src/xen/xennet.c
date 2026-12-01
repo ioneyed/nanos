@@ -16,6 +16,7 @@
 #include "lwip/pbuf.h"
 #include "lwip/etharp.h"
 #include "lwip/snmp.h"
+#include "net/net.h"
 #include "netif/ethernet.h"
 
 #undef memset                   /* ugh, lwIP */
@@ -634,6 +635,7 @@ closure_function(1, 0, void, xennet_rx_service_bh,
             xennet_rx_buf rxb = struct_from_list(i, xennet_rx_buf, l);
             list_delete(i);
             struct netif *n = &xd->ndev.n;
+            rxb->p.pbuf.napi_id = net_get_napi_id(n->num, 0);
             err_enum_t err = n->input((struct pbuf *)&rxb->p, n);
             if (err != ERR_OK) {
                 msg_err("xennet: rx drop by stack, err %d", err);
@@ -722,7 +724,15 @@ static status xennet_enable(xennet_dev xd)
     /* we're kind of always up ... start rx now */
     xd->rx_ring.sring->rsp_event = xd->rx_ring.rsp_cons + 1;
     write_barrier();
-    int rv = xen_unmask_evtchn(xd->evtchn);
+    u32 evtchn_cpu = irq_get_target_cpu(irange(0, 0));
+    int rv = xen_bind_evtchn(xd->evtchn, evtchn_cpu);
+    if (rv < 0) {
+        msg_warn("%s: failed to bind event channel %d to vCPU %d: rv %d", func_ss, xd->evtchn,
+                 evtchn_cpu, rv);
+        irq_put_target_cpu(evtchn_cpu);
+        evtchn_cpu = 0;
+    }
+    rv = xen_unmask_evtchn(xd->evtchn, evtchn_cpu);
     if (rv < 0) {
         s = timm("result", "failed to unmask event channel %d: rv %d", xd->evtchn, rv);
         goto out_dealloc_rx_buffers;

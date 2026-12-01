@@ -908,16 +908,9 @@ static int add_extents_to_file(tfsfile f, rangemap rm)
 }
 
 /* no longer async, but keep completion to match dealloc... */
-void filesystem_alloc(fsfile f, long offset, long len,
+static void tfs_alloc(filesystem fs, fsfile f, long offset, long len,
                       boolean keep_size, fs_status_handler completion)
 {
-    assert(f);
-    filesystem fs = f->fs;
-    if (!fs_is_tfs(fs)) {
-        apply(completion, -EINVAL);
-        return;
-    }
-
     range blocks = range_rshift_pad(irangel(offset, len), fs->blocksize_order);
     tfs_debug("%s: blocks %R%s\n", func_ss, blocks,
               keep_size ? ss(" (keep size)") : sstring_empty());
@@ -1194,9 +1187,7 @@ static int tfs_rename(filesystem fs, tuple old_parent, string old_name, tuple ol
                             tuple new_parent, string new_name, tuple new_md, boolean exchange,
                             boolean *destruct_md)
 {
-    int s = fs_check_rename(old_parent, old_md, new_parent, new_md, exchange);
-    if (s != 0)
-        return s;
+    int s;
     tfs tfs = (struct tfs *)fs;
     s = filesystem_write_eav(tfs, children(new_parent), intern(new_name), old_md, true);
     if (s == 0)
@@ -1424,6 +1415,7 @@ void create_filesystem(heap h,
     fs->storage = allocate_rangemap(h);
     assert(fs->storage != INVALID_ADDRESS);
 #ifdef KERNEL
+    fs->fs.alloc = tfs_alloc;
     spin_lock_init(&fs->storage_lock);
     fs->page_order = pagecache_get_page_order();
     fs->zero_page = pagecache_get_zero_page();

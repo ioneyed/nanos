@@ -3,6 +3,7 @@ KLIB_DIR= $(ROOTDIR)/klib
 MBEDTLS_DIR=	$(VENDORDIR)/mbedtls
 
 KLIBS= \
+	acme \
 	azure \
 	cloud_init \
 	cloudwatch \
@@ -11,6 +12,7 @@ KLIBS= \
 	gcp \
 	ntp \
 	radar \
+	s3fs \
 	sandbox \
 	shmem \
 	special_files \
@@ -20,6 +22,10 @@ KLIBS= \
 	tls \
 	tun \
 	userdata \
+
+SRCS-acme= \
+	$(KLIB_DIR)/acme.c \
+	$(KLIB_DIR)/net_utils.c \
 
 SRCS-azure= \
 	$(KLIB_DIR)/azure.c \
@@ -34,6 +40,7 @@ SRCS-cloud_init= \
 SRCS-cloudwatch= \
 	$(KLIB_DIR)/aws.c \
 	$(KLIB_DIR)/cloudwatch.c \
+	$(KLIB_DIR)/net_utils.c \
 
 SRCS-digitalocean= \
 	$(KLIB_DIR)/crc32.c \
@@ -49,7 +56,14 @@ SRCS-ntp= \
 	$(KLIB_DIR)/ntp.c \
 
 SRCS-radar= \
+	$(KLIB_DIR)/net_utils.c \
 	$(KLIB_DIR)/radar.c \
+
+SRCS-s3fs= \
+	$(KLIB_DIR)/aws.c \
+	$(KLIB_DIR)/net_utils.c \
+	$(KLIB_DIR)/s3fs.c \
+	$(KLIB_DIR)/xml.c \
 
 SRCS-sandbox= \
 	$(KLIB_DIR)/pledge.c \
@@ -162,7 +176,9 @@ SRCS-mbedtls-x509= \
 	$(MBEDTLS_DIR)/library/certs.c \
 	$(MBEDTLS_DIR)/library/pkcs11.c \
 	$(MBEDTLS_DIR)/library/x509.c \
+	$(MBEDTLS_DIR)/library/x509_create.c \
 	$(MBEDTLS_DIR)/library/x509_crt.c \
+	$(MBEDTLS_DIR)/library/x509write_csr.c \
 
 SRCS-mbedtls-tls= \
 	$(MBEDTLS_DIR)/library/ssl_cache.c \
