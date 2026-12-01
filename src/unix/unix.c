@@ -93,7 +93,7 @@ void release_fdesc(fdesc f)
 
 sysreturn user_timeval_get(const struct timeval *tv, timestamp *t)
 {
-    if (!validate_user_memory(tv, sizeof(*tv), false))
+    if (!memory_is_user(tv, sizeof(*tv)))
         return -EFAULT;
     context ctx = get_current_context(current_cpu());
     if (context_set_err(ctx)) {
@@ -106,7 +106,7 @@ sysreturn user_timeval_get(const struct timeval *tv, timestamp *t)
 
 sysreturn user_timespec_get(const struct timespec *ts, timestamp *t)
 {
-    if (!validate_user_memory(ts, sizeof(*ts), false))
+    if (!memory_is_user(ts, sizeof(*ts)))
         return -EFAULT;
     context ctx = get_current_context(current_cpu());
     if (context_set_err(ctx)) {
@@ -119,7 +119,7 @@ sysreturn user_timespec_get(const struct timespec *ts, timestamp *t)
 
 boolean copy_from_user(const void *uaddr, void *kaddr, u64 len)
 {
-    if (!validate_user_memory(uaddr, len, false))
+    if (!memory_is_user(uaddr, len))
         return false;
     context ctx = get_current_context(current_cpu());
     if (!context_set_err(ctx)) {
@@ -132,7 +132,7 @@ boolean copy_from_user(const void *uaddr, void *kaddr, u64 len)
 
 boolean copy_to_user(void *uaddr, const void *kaddr, u64 len)
 {
-    if (!validate_user_memory(uaddr, len, true))
+    if (!memory_is_user(uaddr, len))
         return false;
     context ctx = get_current_context(current_cpu());
     if (!context_set_err(ctx)) {
@@ -355,7 +355,10 @@ closure_func_basic(fault_handler, context, unix_fault_handler,
             goto bug;
         }
 
-        if (is_protection_fault(f)) {
+        /* If the address is mapped with PROT_NONE and there is no page backing it (or the relevant
+         * PTE has been marked as non-present), do not page it in, and treat the fault as a
+         * protection fault. */
+        if (is_protection_fault(f) || !(vm->flags & VMAP_FLAG_PROT_MASK)) {
             if (handle_protection_fault(ctx, vaddr, vm)) {
                 vmap_unlock(p);
                 if (!is_thread_context(ctx))
@@ -581,6 +584,10 @@ process create_process(unix_heaps uh, tuple root, filesystem fs)
     p->root_fs = p->cwd_fs = fs;
     p->cwd = fs->get_inode(fs, filesystem_getroot(fs));
     p->process_root = root;
+
+    u64 id;
+    p->uid = get_u64(root, sym(uid), &id) ? id : 0;
+    p->gid = get_u64(root, sym(gid), &id) ? id : 0;
     p->fdallocator = create_id_heap(locked, locked, 0, infinity, 1, false);
     p->files = allocate_vector(locked, 64);
     zero(p->files, sizeof(p->files));
@@ -607,6 +614,12 @@ process create_process(unix_heaps uh, tuple root, filesystem fs)
     if ((u64)p->pid - 1 < MAX_PROCESSES)
         processes[p->pid - 1] = p;
     return p;
+}
+
+process unix_process(void)
+{
+    /* The process at 0 is the kernel dummy process, the process at 1 is the real user process. */
+    return processes[1];
 }
 
 void process_get_cwd(process p, filesystem *cwd_fs, inode *cwd)

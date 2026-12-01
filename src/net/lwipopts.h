@@ -59,6 +59,9 @@
 /* Must be a type on which atomic operations are supported by the CPU. */
 #define LWIP_PBUF_REF_T u32_t
 
+#define LWIP_PBUF_CUSTOM_DATA   \
+    int napi_id;    \
+
 #define LWIP_CHKSUM_ALGORITHM   3
 
 #define LWIP_WND_SCALE 1
@@ -174,7 +177,6 @@ int lwip_atoi(sstring p);
 void lwip_memcpy(void *a, const void *b, unsigned long len);
 void lwip_memset(void *x, unsigned char v, unsigned long len);
 int lwip_memcmp(const void *x, const void *y, unsigned long len);
-int lwip_strncmp(const char *x, const char *y, unsigned long len);
 
 void lwip_memmove(void *dest, const void *src, unsigned long len);
 
@@ -188,9 +190,9 @@ void lwip_memmove(void *dest, const void *src, unsigned long len);
 
 static inline void *calloc(size_t n, size_t s)
 {
-    void *x = lwip_allocate(n * s);
+    void *x =  lwip_allocate(n*s);
     if (x)
-        lwip_memset(x, 0, n * s);
+        lwip_memset(x, 0, n*s);
     return x;
 }
 

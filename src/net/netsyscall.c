@@ -85,6 +85,7 @@ typedef struct netsock {
     struct sock sock;             /* must be first */
     process p;
     queue incoming;
+    int napi_id;
     err_t lwip_error;             /* lwIP error code; ERR_OK if normal */
     u8 ipv6only:1;
     union {
@@ -96,6 +97,8 @@ typedef struct netsock {
 	struct {
 	    struct udp_pcb *lw;
 	    enum udp_socket_state state;
+	    int sndbuf;               /* SO_SNDBUF, not enforced */
+	    int rcvbuf;               /* limit on the bytes queued for reading, SO_RCVBUF */
 	} udp;
     } info;
     closure_struct(file_io, read);
@@ -124,6 +127,9 @@ typedef struct netsock {
 #define netsock_unlock(s)   spin_unlock_irq(&(s)->sock.f.lock, (s)->lock_flags)
 
 #define DEFAULT_SO_RCVBUF   0x34000 /* same as Linux */
+#define MAX_SO_BUF          0x34000 /* same as Linux, net.core.rmem_max and wmem_max */
+#define MIN_SO_RCVBUF       2304    /* same as Linux */
+#define MIN_SO_SNDBUF       4608    /* same as Linux */
 
 #define TCP_CONG_CTRL_ALGO  "reno"  /* TCP congestion control algorithm name */
 
@@ -445,6 +451,14 @@ static void netsock_tcp_close(netsock s, struct tcp_pcb *tcp_lw)
     netsock_unlock(s);
 }
 
+static void netsock_set_napi_id(netsock s, struct pbuf *p)
+{
+    int id = p->napi_id;
+
+    if ((id & NET_NAPI_ID_MAGIC_MASK) == NET_NAPI_ID_MAGIC)
+        s->napi_id = id;
+}
+
 static inline s64 lwip_to_errno(s8 err)
 {
     switch (err) {
@@ -482,17 +496,25 @@ struct udp_entry {
     u16 rport;
 };
 
-static sysreturn sock_read_bh_internal(netsock s, struct msghdr *msg, int flags,
+static sysreturn sock_read_bh_internal(netsock s, struct msghdr *msg, boolean user_hdr, int flags,
                                        io_completion completion, u64 bqflags, context ctx)
 {
     sysreturn rv = 0;
-    if (context_set_err(ctx)) {
+    if (user_hdr && context_set_err(ctx)) {
         rv = -EFAULT;
         goto out;
     }
     iovec iov = msg->msg_iov;
     u64 length = msg->msg_iovlen;
-    context_clear_err(ctx);
+    sockaddr src_addr = msg->msg_name;
+    if (user_hdr) {
+        context_clear_err(ctx);
+        if ((src_addr && !memory_is_user(src_addr, sizeof(struct sockaddr_in6))) ||
+            (length && !memory_is_user(iov, length * sizeof(*iov)))) {
+            rv = -EFAULT;
+            goto out;
+        }
+    }
 
     netsock_lock(s);
     err_t err = get_lwip_error(s);
@@ -542,7 +564,6 @@ static sysreturn sock_read_bh_internal(netsock s, struct msghdr *msg, int flags,
     }
     msg->msg_controllen = 0;
     msg->msg_flags = 0;
-    sockaddr src_addr = msg->msg_name;
     if (src_addr) {
         socklen_t *addrlen = &msg->msg_namelen;
         if (s->sock.type == SOCK_STREAM) {
@@ -554,6 +575,9 @@ static sysreturn sock_read_bh_internal(netsock s, struct msghdr *msg, int flags,
         }
     }
 
+    void *iov_base = iov->iov_base;
+    u64 iov_len = iov->iov_len;
+    boolean iov_validated = false;
     u64 iov_offset = 0;
     u32 pbuf_idx = 0;
     if ((s->sock.type == SOCK_STREAM) && !(flags & MSG_PEEK)) {
@@ -569,8 +593,11 @@ static sysreturn sock_read_bh_internal(netsock s, struct msghdr *msg, int flags,
 
         while ((length > 0) && cur_buf) {
             if (cur_buf->len > 0) {
-                u64 xfer = MIN(iov->iov_len - iov_offset, cur_buf->len);
-                runtime_memcpy(iov->iov_base + iov_offset, cur_buf->payload, xfer);
+                if (!iov_validated && !memory_is_user(iov_base, iov_len))
+                    page_fault();
+                iov_validated = true;
+                u64 xfer = MIN(iov_len - iov_offset, cur_buf->len);
+                runtime_memcpy(iov_base + iov_offset, cur_buf->payload, xfer);
                 if (!(flags & MSG_PEEK)) {
                     pbuf_consume(cur_buf, xfer);
                     if (s->sock.type == SOCK_STREAM)
@@ -578,10 +605,15 @@ static sysreturn sock_read_bh_internal(netsock s, struct msghdr *msg, int flags,
                 }
                 xfer_total += xfer;
                 iov_offset += xfer;
-                if (iov_offset == iov->iov_len) {
+                if (iov_offset == iov_len) {
                     length--;
-                    iov++;
-                    iov_offset = 0;
+                    if (length) {
+                        iov++;
+                        iov_base = iov->iov_base;
+                        iov_len = iov->iov_len;
+                        iov_validated = false;
+                        iov_offset = 0;
+                    }
                 }
             }
             if ((cur_buf->len == 0) || (flags & MSG_PEEK))
@@ -662,7 +694,8 @@ closure_function(7, 1, sysreturn, sock_read_bh,
         }
     }
     if (!rv)
-        rv = sock_read_bh_internal(bound(s), &msg, bound(flags), bound(completion), flags, ctx);
+        rv = sock_read_bh_internal(bound(s), &msg, false, bound(flags), bound(completion), flags,
+                                   ctx);
     else
         apply(bound(completion), rv);
     if (rv != BLOCKQ_BLOCK_REQUIRED) {
@@ -681,7 +714,8 @@ closure_function(4, 1, sysreturn, recvmsg_bh,
                  netsock, s, struct msghdr *, msg, int, flags, io_completion, completion,
                  u64 flags)
 {
-    sysreturn rv = sock_read_bh_internal(bound(s), bound(msg), bound(flags), bound(completion),
+    sysreturn rv = sock_read_bh_internal(bound(s), bound(msg), true, bound(flags),
+                                         bound(completion),
                                          flags, context_from_closure(closure_self()));
     if (rv != BLOCKQ_BLOCK_REQUIRED)
         closure_finish();
@@ -792,6 +826,8 @@ closure_function(6, 1, sysreturn, socket_write_tcp_bh,
             if (!remain)
                 break;
             buf = iov->iov_base;
+            if (!memory_is_user(buf + buf_offset, n))
+                page_fault();
             if (remain)
                 apiflags |= TCP_WRITE_FLAG_MORE;
         } else {
@@ -858,12 +894,15 @@ static sysreturn socket_write_udp(netsock s, void *source, struct iovec *iov, u6
     ip_addr_t ipaddr;
     u16 port = 0;
     context ctx = get_current_context(current_cpu());
-    if (dest_addr) {
+    u64 xfer_len;
+    if (!source || dest_addr) {
         if (context_set_err(ctx))
             return -EFAULT;
-        sysreturn ret = sockaddr_to_addrport(s, dest_addr, addrlen,
-                                             true,
-            &ipaddr, &port);
+        if (!source)
+            xfer_len = iov_total_len(iov, length);
+        sysreturn ret = 0;
+        if (dest_addr)
+            ret = sockaddr_to_addrport(s, dest_addr, addrlen, true, &ipaddr, &port);
         context_clear_err(ctx);
         if (ret)
             return ret;
@@ -877,7 +916,8 @@ static sysreturn socket_write_udp(netsock s, void *source, struct iovec *iov, u6
         return -EDESTADDRREQ;
     }
 
-    u64 xfer_len = source ? length : iov_total_len(iov, length);
+    if (source)
+        xfer_len = length;
     struct pbuf *pbuf = pbuf_alloc(PBUF_TRANSPORT, xfer_len, PBUF_RAM);
     if (!pbuf) {
         netsock_unlock(s);
@@ -892,7 +932,7 @@ static sysreturn socket_write_udp(netsock s, void *source, struct iovec *iov, u6
     if (source)
         runtime_memcpy(pbuf->payload, source, length);
     else
-        iov_to_buf(pbuf->payload, iov, length);
+        iov_to_buf(pbuf->payload, xfer_len, iov, length);
     context_clear_err(ctx);
     if (dest_addr)
         err = udp_sendto(s->info.udp.lw, pbuf, &ipaddr, port);
@@ -995,10 +1035,10 @@ static boolean siocgifconf_populate(struct netif *n, void *priv)
 
 typedef sysreturn (*socket_ifreq_handler)(struct ifreq *ifreq, struct netif *netif);
 
-static sysreturn socket_ifreq(struct ifreq *ifreq, boolean set, socket_ifreq_handler handler)
+static sysreturn socket_ifreq(struct ifreq *ifreq, socket_ifreq_handler handler)
 {
     context ctx = get_current_context(current_cpu());
-    if (!validate_user_memory(ifreq, sizeof(struct ifreq), !set) || context_set_err(ctx))
+    if (!memory_is_user(ifreq, sizeof(struct ifreq)) || context_set_err(ctx))
         return -EFAULT;
     struct netif *netif = netif_find(sstring_from_cstring(ifreq->ifr_name, IFNAMSIZ));
     context_clear_err(ctx);
@@ -1103,7 +1143,7 @@ sysreturn socket_ioctl(struct sock *s, unsigned long request, vlist ap)
     case SIOCGIFNAME: {
         struct ifreq *ifreq = varg(ap, struct ifreq *);
         context ctx = get_current_context(current_cpu());
-        if (!validate_user_memory(ifreq, sizeof(struct ifreq), true) || context_set_err(ctx))
+        if (!memory_is_user(ifreq, sizeof(struct ifreq)) || context_set_err(ctx))
             return -EFAULT;
         struct netif *netif = netif_get_by_index(ifreq->ifr.ifr_ivalue);
         context_clear_err(ctx);
@@ -1123,7 +1163,7 @@ sysreturn socket_ioctl(struct sock *s, unsigned long request, vlist ap)
     case SIOCGIFCONF: {
         struct ifconf *ifconf = varg(ap, struct ifconf *);
         context ctx = get_current_context(current_cpu());
-        if (!validate_user_memory(ifconf, sizeof(struct ifconf), true) || context_set_err(ctx))
+        if (!memory_is_user(ifconf, sizeof(struct ifconf)) || context_set_err(ctx))
             return -EFAULT;
         ifconf->ifc_len = 0;
         boolean get_len = (ifconf->ifc.ifc_req == NULL);
@@ -1141,25 +1181,25 @@ sysreturn socket_ioctl(struct sock *s, unsigned long request, vlist ap)
         }
     }
     case SIOCGIFFLAGS:
-        return socket_ifreq(varg(ap, struct ifreq *), false, socket_get_flags);
+        return socket_ifreq(varg(ap, struct ifreq *), socket_get_flags);
     case SIOCSIFFLAGS:
-        return socket_ifreq(varg(ap, struct ifreq *), true, socket_set_flags);
+        return socket_ifreq(varg(ap, struct ifreq *), socket_set_flags);
     case SIOCGIFADDR:
-        return socket_ifreq(varg(ap, struct ifreq *), false, socket_get_addr);
+        return socket_ifreq(varg(ap, struct ifreq *), socket_get_addr);
     case SIOCSIFADDR:
-        return socket_ifreq(varg(ap, struct ifreq *), true, socket_set_addr);
+        return socket_ifreq(varg(ap, struct ifreq *), socket_set_addr);
     case SIOCGIFNETMASK:
-        return socket_ifreq(varg(ap, struct ifreq *), false, socket_get_netmask);
+        return socket_ifreq(varg(ap, struct ifreq *), socket_get_netmask);
     case SIOCSIFNETMASK:
-        return socket_ifreq(varg(ap, struct ifreq *), true, socket_set_netmask);
+        return socket_ifreq(varg(ap, struct ifreq *), socket_set_netmask);
     case SIOCGIFMTU:
-        return socket_ifreq(varg(ap, struct ifreq *), false, socket_get_mtu);
+        return socket_ifreq(varg(ap, struct ifreq *), socket_get_mtu);
     case SIOCSIFMTU:
-        return socket_ifreq(varg(ap, struct ifreq *), true, socket_set_mtu);
+        return socket_ifreq(varg(ap, struct ifreq *), socket_set_mtu);
     case SIOCGIFHWADDR:
-        return socket_ifreq(varg(ap, struct ifreq *), false, socket_get_hwaddr);
+        return socket_ifreq(varg(ap, struct ifreq *), socket_get_hwaddr);
     case SIOCGIFINDEX:
-        return socket_ifreq(varg(ap, struct ifreq *), false, socket_get_index);
+        return socket_ifreq(varg(ap, struct ifreq *), socket_get_index);
     default:
         return ioctl_generic(&s->f, request, ap);
     }
@@ -1356,7 +1396,7 @@ static void udp_input_lower(void *z, struct udp_pcb *pcb, struct pbuf *p,
     assert(pcb == s->info.udp.lw);
     if (p) {
 	netsock_lock(s);
-	if ((s->sock.rx_len + p->tot_len > so_rcvbuf) || queue_full(s->incoming)) {
+	if ((s->sock.rx_len + p->tot_len > s->info.udp.rcvbuf) || queue_full(s->incoming)) {
 	    netsock_unlock(s);
 	    pbuf_free(p);
 	    return;
@@ -1369,6 +1409,7 @@ static void udp_input_lower(void *z, struct udp_pcb *pcb, struct pbuf *p,
 	e->rport = port;
 	assert(enqueue(s->incoming, e));
 	s->sock.rx_len += p->tot_len;
+	netsock_set_napi_id(s, p);
 	wakeup_sock(s, WAKEUP_SOCK_RX);
     } else {
 	msg_err("%s error: null pbuf", func_ss);
@@ -1396,6 +1437,7 @@ static int allocate_sock(process p, int af, int type, u32 flags, boolean alloc_f
     s->sock.f.events = init_closure_func(&s->events, fdesc_events, socket_events);
     s->sock.f.ioctl = init_closure_func(&s->ioctl, fdesc_ioctl, netsock_ioctl);
     s->p = p;
+    s->napi_id = 0;
 
     s->incoming = allocate_queue(h, SOCK_QUEUE_LEN);
     if (s->incoming == INVALID_ADDRESS) {
@@ -1457,6 +1499,8 @@ static int allocate_udp_sock(process p, int af, struct udp_pcb *pcb, u32 flags)
     if (fd >= 0) {
         s->info.udp.lw = pcb;
         s->info.udp.state = UDP_SOCK_CREATED;
+        s->info.udp.sndbuf = TCP_SND_BUF;
+        s->info.udp.rcvbuf = so_rcvbuf;
         udp_recv(pcb, udp_input_lower, s);
     }
     return fd;
@@ -1546,6 +1590,7 @@ static err_t tcp_input_lower(void *z, struct tcp_pcb *pcb, struct pbuf *p, err_t
             return ERR_BUF;     /* XXX verify */
         }
         s->sock.rx_len += p->tot_len;
+        netsock_set_napi_id(s, p);
     }
     wakeup_sock(s, WAKEUP_SOCK_RX);
 
@@ -1599,7 +1644,7 @@ static sysreturn netsock_bind(struct sock *sock, struct sockaddr *addr,
 
 sysreturn bind(int sockfd, struct sockaddr *addr, socklen_t addrlen)
 {
-    if (!validate_user_memory(addr, addrlen, false))
+    if (!memory_is_user(addr, addrlen))
         return -EFAULT;
     struct sock *s = resolve_socket(current->p, sockfd);
     net_debug("sock %d, type %d\n", sockfd, s->type);
@@ -1797,7 +1842,7 @@ static sysreturn netsock_connect(struct sock *sock, struct sockaddr *addr,
 
 sysreturn connect(int sockfd, struct sockaddr *addr, socklen_t addrlen)
 {
-    if (!validate_user_memory(addr, addrlen, false))
+    if (!memory_is_user(addr, addrlen))
         return -EFAULT;
     struct sock *sock = resolve_socket(current->p, sockfd);
     if (!sock->connect) {
@@ -1848,8 +1893,7 @@ static sysreturn netsock_sendto(struct sock *sock, void *buf, u64 len,
 sysreturn sendto(int sockfd, void *buf, u64 len, int flags,
 		 struct sockaddr *dest_addr, socklen_t addrlen)
 {
-    if (!validate_user_memory(buf, len, false) ||
-            (dest_addr && !validate_user_memory(dest_addr, addrlen, false)))
+    if (!memory_is_user(buf, len) || (dest_addr && !memory_is_user(dest_addr, addrlen)))
         return -EFAULT;
     struct sock *sock = resolve_socket(current->p, sockfd);
     net_debug("sendto %d, buf %p, len %ld, flags %x, dest_addr %p, addrlen %d\n",
@@ -1869,7 +1913,7 @@ sysreturn socket_send(fdesc f, void *buf, u64 len, context ctx, boolean in_bh,
 {
     if (f->type != FDESC_TYPE_SOCKET)
         return io_complete(completion, -ENOTSOCK);
-    if (!validate_user_memory(buf, len, false))
+    if (!memory_is_user(buf, len))
         return io_complete(completion, -EFAULT);
     struct sock *sock = struct_from_field(f, struct sock *, f);
     return sock->sendto(sock, buf, len, 0, 0, 0, ctx, in_bh, completion);
@@ -1881,16 +1925,24 @@ static sysreturn netsock_sendmsg(struct sock *s, const struct msghdr *msg, int f
     sysreturn rv = sendto_prepare(s, flags);
     if (rv < 0)
         goto out;
-    return socket_write_internal(s, 0, msg->msg_iov, msg->msg_iovlen, flags,
-                                 msg->msg_name, msg->msg_namelen,
-                                 get_current_context(current_cpu()), in_bh, completion);
+    context ctx = get_current_context(current_cpu());
+    if (context_set_err(ctx)) {
+        rv = -EFAULT;
+        goto out;
+    }
+    struct iovec *iov = msg->msg_iov;
+    u64 iov_len = msg->msg_iovlen;
+    struct sockaddr *addr = msg->msg_name;
+    socklen_t addr_len = msg->msg_namelen;
+    context_clear_err(ctx);
+    return socket_write_internal(s, 0, iov, iov_len, flags, addr, addr_len, ctx, in_bh, completion);
   out:
     return io_complete(completion, rv);
 }
 
 sysreturn sendmsg(int sockfd, const struct msghdr *msg, int flags)
 {
-    if (!validate_msghdr(msg, false))
+    if (!memory_is_user(msg, sizeof(struct msghdr)))
         return -EFAULT;
     struct sock *s = resolve_socket(current->p, sockfd);
     net_debug("sock %d, type %d, msg %p, flags 0x%x\n", s->fd, s->type, msg, flags);
@@ -1943,12 +1995,8 @@ sysreturn sendmmsg(int sockfd, struct mmsghdr *msgvec, unsigned int vlen,
 {
     if (vlen == 0)
         return 0;
-    if (!validate_user_memory(msgvec, vlen * sizeof(struct mmsghdr), true))
+    if (!memory_is_user(msgvec, vlen * sizeof(struct mmsghdr)))
         return -EFAULT;
-    for (int i = 0; i < vlen; i++) {
-        if (!validate_msghdr(&msgvec[i].msg_hdr, false))
-            return -EFAULT;
-    }
     thread t = current;
     struct sock *s = resolve_socket(t->p, sockfd);
 
@@ -1997,8 +2045,8 @@ sysreturn recvfrom(int sockfd, void * buf, u64 len, int flags,
 {
     /* Use a dummy value for the address length, instead of reading it from addrlen (the value
      * pointed to by addrlen might change before this syscall completes). */
-    if (src_addr && (!validate_user_memory(addrlen, sizeof(socklen_t), true) ||
-                     !validate_user_memory(src_addr, PAGESIZE, true)))
+    if (src_addr && (!memory_is_user(addrlen, sizeof(socklen_t)) ||
+                     !memory_is_user(src_addr, PAGESIZE)))
         return -EFAULT;
 
     struct sock *sock = resolve_socket(current->p, sockfd);
@@ -2019,7 +2067,7 @@ sysreturn socket_recv(fdesc f, void *buf, u64 len, context ctx, boolean in_bh,
 {
     if (f->type != FDESC_TYPE_SOCKET)
         return io_complete(completion, -ENOTSOCK);
-    if (!validate_user_memory(buf, len, true))
+    if (!memory_is_user(buf, len))
         return io_complete(completion, -EFAULT);
     struct sock *sock = struct_from_field(f, struct sock *, f);
     return sock->recvfrom(sock, buf, len, 0, 0, 0, ctx, in_bh, completion);
@@ -2043,7 +2091,7 @@ static sysreturn netsock_recvmsg(struct sock *sock, struct msghdr *msg,
 
 sysreturn recvmsg(int sockfd, struct msghdr *msg, int flags)
 {
-    if (!validate_msghdr(msg, true))
+    if (!memory_is_user(msg, sizeof(*msg)))
         return -EFAULT;
     struct sock *s = resolve_socket(current->p, sockfd);
     net_debug("sock %d, type %d, thread %ld\n", s->fd, s->type, current->tid);
@@ -2097,12 +2145,8 @@ define_closure_function(0, 0, void, recvmmsg_next)
 sysreturn recvmmsg(int sockfd, struct mmsghdr *msgvec, unsigned int vlen, int flags,
                    struct timespec *timeout)
 {
-    if (!validate_user_memory(msgvec, vlen * sizeof(struct mmsghdr), true))
+    if (!memory_is_user(msgvec, vlen * sizeof(struct mmsghdr)))
         return -EFAULT;
-    for (int i = 0; i < vlen; i++) {
-        if (!validate_msghdr(&msgvec[i].msg_hdr, true))
-            return -EFAULT;
-    }
     if (vlen == 0)
         return 0;
     if (timeout)
@@ -2241,7 +2285,14 @@ closure_function(5, 1, sysreturn, accept_bh,
     }
 
     context ctx = context_from_closure(closure_self());
-    child = dequeue(s->incoming);
+
+    while ((child = dequeue(s->incoming)) != INVALID_ADDRESS) {
+        if (child->info.tcp.state == TCP_SOCK_UNDEFINED)
+            /* The peer is gone before this connection could be accepted; drop it here. */
+            apply(child->sock.f.close, 0, io_completion_ignore);
+        else
+            break;
+    }
     if (child == INVALID_ADDRESS) {
         if ((s->sock.f.flags & SOCK_NONBLOCK) || (bqflags & BLOCKQ_ACTION_TIMEDOUT)) {
             rv = -EAGAIN;
@@ -2357,8 +2408,7 @@ sysreturn socket_accept4(fdesc f, struct sockaddr *addr, socklen_t *addrlen, int
 
     /* Use a dummy value for the address length, instead of reading it from addrlen (the value
      * pointed to by addrlen might change before this syscall completes). */
-    if (addr && (!validate_user_memory(addrlen, sizeof(socklen_t), true) ||
-                 !validate_user_memory(addr, PAGESIZE, true)))
+    if (addr && (!memory_is_user(addrlen, sizeof(socklen_t)) || !memory_is_user(addr, PAGESIZE)))
         return io_complete(completion, -EFAULT);
 
     struct sock *sock = struct_from_field(f, struct sock *, f);
@@ -2517,6 +2567,23 @@ static sysreturn netsock_setsockopt(struct sock *sock, int level,
             break;
         case SO_REUSEPORT:
             goto unimplemented;
+        case SO_SNDBUF:
+        case SO_RCVBUF:
+            rv = sockopt_copy_from_user(optval, optlen, &opt_val, sizeof(int));
+            if (rv)
+                goto out;
+            if (s->sock.type == SOCK_DGRAM) {
+                u32 v = opt_val.val;    /* as in Linux, a negative value is a large one */
+                u32 max = (optname == SO_RCVBUF) ? MAX(MAX_SO_BUF, so_rcvbuf) : MAX_SO_BUF;
+                u64 val = (u64)MIN(v, max) * 2;
+                netsock_lock(s);
+                if (optname == SO_SNDBUF)
+                    s->info.udp.sndbuf = MAX(val, MIN_SO_SNDBUF);
+                else
+                    s->info.udp.rcvbuf = MIN(MAX(val, MIN_SO_RCVBUF), MASK(31));
+                netsock_unlock(s);
+            }
+            break;
         case SO_RCVTIMEO:
             rv = sockopt_copy_from_user(optval, optlen, &opt_val, sizeof(opt_val.timeo));
             if (rv)
@@ -2703,10 +2770,18 @@ static sysreturn netsock_getsockopt(struct sock *sock, int level,
             ret_optval.val = -lwip_to_errno(get_and_clear_lwip_error(s));
             break;
         case SO_SNDBUF:
-            ret_optval.val = (s->sock.type == SOCK_STREAM) ? TCP_SND_BUF : 0;
+            if (s->sock.type == SOCK_DGRAM) {
+                ret_optval.val = s->info.udp.sndbuf;
+            } else {
+                ret_optval.val = TCP_SND_BUF;
+            }
             break;
         case SO_RCVBUF:
-            ret_optval.val = so_rcvbuf;
+            if (s->sock.type == SOCK_DGRAM) {
+                ret_optval.val = s->info.udp.rcvbuf;
+            } else {
+                ret_optval.val = so_rcvbuf;
+            }
             break;
         case SO_PRIORITY:
             ret_optval.val = 0; /* default value in Linux */
@@ -2754,6 +2829,9 @@ static sysreturn netsock_getsockopt(struct sock *sock, int level,
         case SO_DOMAIN:
             ret_optval.val = s->sock.domain;
             break;
+        case SO_INCOMING_NAPI_ID:
+            ret_optval.val = s->napi_id;
+            break;
         default:
             goto unimplemented;
         }
@@ -2797,6 +2875,15 @@ static sysreturn netsock_getsockopt(struct sock *sock, int level,
             zero(ret_optval.str, sizeof(ret_optval.str));
             runtime_memcpy(ret_optval.str, TCP_CONG_CTRL_ALGO, sizeof(TCP_CONG_CTRL_ALGO));
             ret_optlen = sizeof(ret_optval.str);
+            break;
+        case TCP_KEEPIDLE:
+            ret_optval.val = TCP_KEEPIDLE_DEFAULT / THOUSAND;
+            break;
+        case TCP_KEEPINTVL:
+            ret_optval.val = TCP_KEEPINTVL_DEFAULT / THOUSAND;
+            break;
+        case TCP_KEEPCNT:
+            ret_optval.val = TCP_KEEPCNT_DEFAULT;
             break;
         case TCP_CORK:
         case TCP_DEFER_ACCEPT:

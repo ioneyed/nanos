@@ -30,8 +30,8 @@ void filesystem_release(filesystem fs);
 
 timestamp filesystem_get_atime(filesystem fs, tuple t);
 timestamp filesystem_get_mtime(filesystem fs, tuple t);
-void filesystem_set_atime(filesystem fs, tuple t, timestamp tim);
-void filesystem_set_mtime(filesystem fs, tuple t, timestamp tim);
+int filesystem_set_atime(filesystem fs, tuple t, timestamp tim);
+int filesystem_set_mtime(filesystem fs, tuple t, timestamp tim);
 
 #define filesystem_update_atime(fs, t) \
     filesystem_set_atime(fs, t, now(CLOCK_ID_REALTIME))
@@ -79,6 +79,8 @@ struct filesystem {
                         boolean *destruct_md);
     int (*write_attr)(filesystem fs, tuple md, sstring name, buffer value);
     int (*truncate)(filesystem fs, fsfile f, u64 len);
+    void (*alloc)(filesystem fs, fsfile f, long offset, long len, boolean keep_size,
+                  fs_status_handler completion);
     int (*get_fsfile)(filesystem fs, tuple md, fsfile *f);
     fs_io file_read;
     fs_io file_write;
@@ -154,6 +156,7 @@ static inline u64 sector_from_offset(filesystem fs, bytes b)
 #endif
 
 tuple fs_new_entry(filesystem fs);
+void fs_cleanup_dir_entry(tuple md);
 
 boolean file_tuple_is_ancestor(tuple t1, tuple t2, tuple p2);
 int fs_check_rename(tuple old_parent, tuple old_md, tuple new_parent, tuple new_md,
@@ -274,7 +277,7 @@ int filesystem_resolve_sstring(filesystem *fs, tuple cwd, sstring f, tuple *entr
 int filesystem_resolve_sstring_follow(filesystem *fs, tuple cwd, sstring f, tuple *entry,
         tuple *parent);
 
-int filesystem_follow_links(filesystem *fs, tuple link, tuple parent,
+int filesystem_follow_links(filesystem *fs, tuple link, tuple parent, int hop_count,
                             tuple *target);
 
 int file_get_path(filesystem fs, inode ino, char *buf, u64 len);

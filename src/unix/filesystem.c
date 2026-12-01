@@ -50,12 +50,14 @@ u16 stat_mode(process p, int type, tuple meta)
         return 0;
     }
     u32 perms = file_meta_perms(p, meta);
+
+    /* Some programs may refuse to run if files have 'group' or 'other' permission bits set. */
     if (perms & ACCESS_PERM_READ)
-        mode |= 0444;
+        mode |= 0400;
     if (perms & ACCESS_PERM_WRITE)
-        mode |= 0222;
+        mode |= 0200;
     if (perms & ACCESS_PERM_EXEC)
-        mode |= 0111;
+        mode |= 0100;
     return mode;
 }
 
@@ -92,10 +94,32 @@ void file_readahead(file f, u64 offset, u64 len)
     }
 }
 
-static sysreturn file_io_init_internal(file f, u64 offset, struct iovec *iov, int count, sg_list sg)
+static sysreturn file_io_init_internal(file f, u64 offset, boolean direct_io,
+                                       struct iovec *iov, int count, boolean user_iov, sg_list sg)
 {
-    if (!(f->f.flags & O_DIRECT)) {
-        return iov_to_sg(sg, iov, count) ? 0 : -ENOMEM;
+    if (!direct_io) {
+        for (int i = 0; i < count; i++) {
+            void *base = iov[i].iov_base;
+            u64 len = iov[i].iov_len;
+            u64 offset = 0;
+            boolean validated = false;
+            while (len > 0) {
+                if (user_iov && !validated && !memory_is_user(base, len))
+                    return -EFAULT;
+                validated = true;
+                u64 buf_len = MIN(len, U32_MAX & ~PAGEMASK);
+                sg_buf sgb = sg_list_tail_add(sg, buf_len);
+                if (sgb == INVALID_ADDRESS)
+                    return -ENOMEM;
+                sgb->buf = base + offset;
+                sgb->size = buf_len;
+                sgb->offset = 0;
+                sgb->refcount = 0;
+                len -= buf_len;
+                offset += buf_len;
+            }
+        }
+        return 0;
     }
     u64 block_mask = fs_blocksize(f->fs) - 1;
     if (offset & block_mask)
@@ -105,6 +129,8 @@ static sysreturn file_io_init_internal(file f, u64 offset, struct iovec *iov, in
         if (len == 0)
             continue;
         void *ptr = iov[i].iov_base;
+        if (user_iov && !memory_is_user(ptr, len))
+            return -EFAULT;
         if ((u64_from_pointer(ptr) & block_mask) || (len & block_mask))
             return -EINVAL;
         touch_memory(ptr, len);
@@ -151,23 +177,28 @@ static sysreturn file_io_init_internal(file f, u64 offset, struct iovec *iov, in
     return 0;
 }
 
-sysreturn file_io_init_sg(file f, u64 offset, struct iovec *iov, int count, sg_list *sgp)
+sysreturn file_io_init_sg(file f, u64 offset, struct iovec *iov, int count, boolean user_iov,
+                          sg_list *sgp)
 {
     sg_list sg = sg_new(count);
     if (sg == INVALID_ADDRESS)
         return -ENOMEM;
+    boolean direct_io = !!(f->f.flags & O_DIRECT);
     sysreturn rv;
-    context ctx = get_current_context(current_cpu());
-    if (context_set_err(ctx)) {
-        rv = -EFAULT;
-        goto out;
+    context ctx;
+    if (user_iov || direct_io) {
+        ctx = get_current_context(current_cpu());
+        if (context_set_err(ctx)) {
+            rv = -EFAULT;
+            goto out;
+        }
     }
-    rv = file_io_init_internal(f, offset, iov, count, sg);
+    rv = file_io_init_internal(f, offset, direct_io, iov, count, user_iov, sg);
     if (!rv)
         *sgp = sg;
-  out:
-    if (rv != -EFAULT)
+    if (user_iov || direct_io)
         context_clear_err(ctx);
+  out:
     if (rv < 0)
         deallocate_sg_list(sg);
     return rv;
@@ -297,8 +328,9 @@ static sysreturn utime_internal(const char *filename, timestamp actime,
     filesystem cwd_fs = fs;
     sysreturn rv = filesystem_get_node(&fs, cwd, filename_ss, FS_NODE_FOLLOW, &t, 0, 0);
     if (rv == 0) {
-        filesystem_set_atime(fs, t, actime);
-        filesystem_set_mtime(fs, t, modtime);
+        rv = filesystem_set_atime(fs, t, actime);
+        if (rv == 0)
+            rv = filesystem_set_mtime(fs, t, modtime);
         filesystem_put_node(fs, t);
     }
     filesystem_release(cwd_fs);
@@ -310,7 +342,7 @@ sysreturn utime(const char *filename, const struct utimbuf *times)
     context ctx;
     if (times) {
         ctx = get_current_context(current_cpu());
-        if (!validate_user_memory(times, sizeof(struct utimbuf), false) || context_set_err(ctx))
+        if (!memory_is_user(times, sizeof(struct utimbuf)) || context_set_err(ctx))
             return -EFAULT;
     }
     timestamp atime = times ? seconds(times->actime) : now(CLOCK_ID_REALTIME);
@@ -325,7 +357,7 @@ sysreturn utimes(const char *filename, const struct timeval times[2])
     context ctx;
     if (times) {
         ctx = get_current_context(current_cpu());
-        if (!validate_user_memory(times, 2 * sizeof(struct timeval), false) || context_set_err(ctx))
+        if (!memory_is_user(times, 2 * sizeof(struct timeval)) || context_set_err(ctx))
             return -EFAULT;
     }
     /* Sub-second precision is not supported. */
@@ -357,7 +389,7 @@ sysreturn utimensat(int dirfd, const char *filename, const struct timespec times
     timestamp atime, mtime;
     if (times) {
         context ctx = get_current_context(current_cpu());
-        if (!validate_user_memory(times, 2 * sizeof(struct timespec), false) ||
+        if (!memory_is_user(times, 2 * sizeof(struct timespec)) ||
             context_set_err(ctx))
             return -EFAULT;
         if (!utimens_is_valid(&times[0]) || !utimens_is_valid(&times[1]))
@@ -399,9 +431,9 @@ sysreturn utimensat(int dirfd, const char *filename, const struct timespec times
     }
     if (rv == 0) {
         if (atime != infinity)
-            filesystem_set_atime(fs, t, atime);
-        if (mtime != infinity)
-            filesystem_set_mtime(fs, t, mtime);
+            rv = filesystem_set_atime(fs, t, atime);
+        if ((rv == 0) && (mtime != infinity))
+            rv = filesystem_set_mtime(fs, t, mtime);
         if (filename) {
             filesystem_put_node(fs, t);
             filesystem_release(cwd_fs);
@@ -415,7 +447,7 @@ sysreturn utimensat(int dirfd, const char *filename, const struct timespec times
 static sysreturn statx_internal(filesystem fs, int type, tuple n, fsfile f, struct statx *statxbuf)
 {
     context ctx = get_current_context(current_cpu());
-    if (!validate_user_memory(statxbuf, sizeof(struct rlimit), true) || context_set_err(ctx))
+    if (!memory_is_user(statxbuf, sizeof(struct rlimit)) || context_set_err(ctx))
         return -EFAULT;
     zero(statxbuf, sizeof(*statxbuf));
     statxbuf->stx_mode = stat_mode(current->p, type, n);
@@ -625,6 +657,8 @@ static sysreturn xattr_check(filesystem fs, const char *name, sstring *name_ss)
 static sysreturn setxattr_internal(filesystem fs, tuple n, const char *name,
                                    const void *val, u64 size, int flags)
 {
+    if (fs->ro)
+        return -EROFS;
     sstring attr_name;
     sysreturn rv = xattr_check(fs, name, &attr_name);
     if (rv)
@@ -825,19 +859,40 @@ sysreturn fallocate(int fd, int mode, long offset, long len)
     } else if (!fdesc_is_writable(desc)) {
         rv = -EBADF;
         goto out;
+    } else if ((offset < 0) || (len <= 0)) {
+        rv = -EINVAL;
+        goto out;
     }
 
     heap h = heap_locked(get_kernel_heaps());
     file f = (file) desc;
+    fsfile fsf = f->fsf;
+    filesystem fs = f->fs;
+    if (fs->get_seals) {
+        u64 seals;
+        if (fs->get_seals(fs, fsf, &seals) == 0) {
+            /* Allocating does not change what the file reads as, so a write
+               seal forbids punching holes only, while a grow seal forbids
+               allocating past the end of the file. */
+            boolean forbidden;
+            if (mode & FALLOC_FL_PUNCH_HOLE)
+                forbidden = !!(seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE));
+            else
+                forbidden = (seals & F_SEAL_GROW) && (offset + len > fsfile_get_length(fsf));
+            if (forbidden) {
+                rv = -EPERM;
+                goto out;
+            }
+        }
+    }
     switch (mode) {
     case 0:
     case FALLOC_FL_KEEP_SIZE:
-        filesystem_alloc(f->fsf, offset, len,
-                         mode == FALLOC_FL_KEEP_SIZE,
+        filesystem_alloc(fsf, offset, len, mode == FALLOC_FL_KEEP_SIZE,
                          closure(h, fs_op_complete, current, f));
         break;
     case FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE:
-        filesystem_dealloc(f->fsf, offset, len,
+        filesystem_dealloc(fsf, offset, len,
                            closure(h, fs_op_complete, current, f));
         break;
     default:

@@ -106,32 +106,36 @@ timestamp filesystem_get_mtime(filesystem fs, tuple t)
     return filesystem_get_time(fs, t, sym(mtime));
 }
 
-static inline void filesystem_set_time(filesystem fs, tuple t, symbol s,
+static inline int filesystem_set_time(filesystem fs, tuple t, symbol s,
         timestamp tim)
 {
+    if (fs->ro)
+        return -EROFS;
     timestamp cur_time = 0;
     value time_val = get(t, s);
     if (time_val) {
         u64_from_value(time_val, &cur_time);
     }
     if (tim != cur_time) {
+        value new_time_val = value_from_u64(tim);
+        if (new_time_val == INVALID_ADDRESS)
+            return -ENOMEM;
+        set(t, s, new_time_val);
         if (time_val) {
             deallocate_value(time_val);
         }
-        time_val = value_from_u64(tim);
-        assert(time_val);
-        set(t, s, time_val);
     }
+    return 0;
 }
 
-void filesystem_set_atime(filesystem fs, tuple t, timestamp tim)
+int filesystem_set_atime(filesystem fs, tuple t, timestamp tim)
 {
-    filesystem_set_time(fs, t, sym(atime), tim);
+    return filesystem_set_time(fs, t, sym(atime), tim);
 }
 
-void filesystem_set_mtime(filesystem fs, tuple t, timestamp tim)
+int filesystem_set_mtime(filesystem fs, tuple t, timestamp tim)
 {
-    filesystem_set_time(fs, t, sym(mtime), tim);
+    return filesystem_set_time(fs, t, sym(mtime), tim);
 }
 
 u64 filesystem_get_rdev(filesystem fs, tuple t)
@@ -350,12 +354,15 @@ void filesystem_write_linear(fsfile f, void *src, range q, io_status_handler io_
                                 "fsstatus", "%d", -ENOMEM), 0);
         return;
     }
+    sg_buf sgb;
     u64 tail_len = length & (block_size - 1);
-    sg_buf sgb = sg_list_tail_add(sg, length - tail_len);
-    sgb->buf = src;
-    sgb->size = length - tail_len;
-    sgb->offset = 0;
-    sgb->refcount = 0;
+    if (tail_len < length) {
+        sgb = sg_list_tail_add(sg, length - tail_len);
+        sgb->buf = src;
+        sgb->size = length - tail_len;
+        sgb->offset = 0;
+        sgb->refcount = 0;
+    }
     void *tail_buf;
     if (tail_len) {
         tail_buf = allocate(fs->h, block_size);
@@ -376,6 +383,16 @@ void filesystem_write_linear(fsfile f, void *src, range q, io_status_handler io_
     }
     filesystem_write_sg(f, sg, q, closure(fs->h, filesystem_write_complete,
                                           fs, sg, length, tail_buf, io_complete));
+}
+
+void filesystem_alloc(fsfile f, long offset, long len, boolean keep_size,
+                      fs_status_handler completion)
+{
+    filesystem fs = f->fs;
+    if (fs->alloc)
+        fs->alloc(fs, f, offset, len, keep_size, completion);
+    else
+        apply(completion, -EOPNOTSUPP);
 }
 
 int filesystem_truncate(filesystem fs, fsfile f, u64 len)
@@ -478,6 +495,22 @@ static int fs_create_dir_entry(filesystem fs, tuple parent, string name, tuple m
         fs_notify_create(md, parent, name_sym);
     }
     return s;
+}
+
+void fs_cleanup_dir_entry(tuple md)
+{
+    symbol parent_sym = sym(..);
+    tuple parent = get_tuple(md, parent_sym);
+    if (parent) {
+        tuple c = children(parent);
+        if (c) {
+            symbol name = tuple_get_symbol(c, md);
+            if (name)
+                set(c, name, 0);
+        }
+        set(md, parent_sym, 0);
+    }
+    destruct_value(md, true);
 }
 
 closure_function(1, 2, boolean, file_unlink_each,
@@ -844,6 +877,9 @@ int filesystem_rename(filesystem oldfs, inode oldwd, sstring oldpath,
     string newname = alloca_wrap_sstring(filename_from_path(newpath));
     symbol new_s = intern(newname);
     boolean destruct_md;
+    s = fs_check_rename(oldparent, old, newparent, new, false);
+    if (s != 0)
+        goto out;
     s = oldfs->rename(oldfs, oldparent, oldname, old, newparent, newname, new, false, &destruct_md);
     if (s == 0) {
         set(children(oldparent), old_s, 0);
@@ -917,6 +953,9 @@ int filesystem_exchange(filesystem fs1, inode wd1, sstring path1,
         goto out;
     string name1 = alloca_wrap_sstring(filename_from_path(path1));
     string name2 = alloca_wrap_sstring(filename_from_path(path2));
+    s = fs_check_rename(parent1, n1, parent2, n2, true);
+    if (s != 0)
+        goto out;
     s = fs1->rename(fs1, parent1, name1, n1, parent2, name2, n2, true, 0);
     if (s == 0) {
         set(children(parent1), intern(name1), n2);
@@ -1164,11 +1203,9 @@ static tuple lookup_follow(filesystem *fs, tuple t, string a, tuple *p)
  * is updated to point to the new filesystem.
  * The refcount of the filesystem returned via the 'fs' pointer is incremented. */
 // fused buffer wrap, split, and resolve
-int filesystem_resolve_sstring(filesystem *fs, tuple cwd, sstring f, tuple *entry,
-                    tuple *parent)
+static int filesystem_resolve_internal(filesystem *fs, tuple cwd, sstring f,
+                                       tuple *entry, tuple *parent, int chain_depth)
 {
-    assert(fs_path_helper.get_root_fs);
-
     tuple t;
     if (!sstring_is_empty(f) && (f.ptr[0] == '/')) {
         filesystem root_fs = fs_path_helper.get_root_fs();
@@ -1206,7 +1243,7 @@ int filesystem_resolve_sstring(filesystem *fs, tuple cwd, sstring f, tuple *entr
                     err = -ENOENT;
                     goto done;
                 }
-                err = filesystem_follow_links(fs, t, p, &t);
+                err = filesystem_follow_links(fs, t, p, chain_depth, &t);
                 if (err) {
                     t = false;
                     goto done;
@@ -1244,6 +1281,13 @@ done:
     return (t ? 0 : err);
 }
 
+int filesystem_resolve_sstring(filesystem *fs, tuple cwd, sstring f, tuple *entry,
+                    tuple *parent)
+{
+    assert(fs_path_helper.get_root_fs);
+    return filesystem_resolve_internal(fs, cwd, f, entry, parent, 0);
+}
+
 /* Same as filesystem_resolve_sstring(), but if the path resolves to a symbolic link, the link is
  * followed. */
 int filesystem_resolve_sstring_follow(filesystem *fs, tuple cwd, sstring f, tuple *entry,
@@ -1252,7 +1296,7 @@ int filesystem_resolve_sstring_follow(filesystem *fs, tuple cwd, sstring f, tupl
     tuple t, p;
     int ret = filesystem_resolve_sstring(fs, cwd, f, &t, &p);
     if (!ret) {
-        ret = filesystem_follow_links(fs, t, p, &t);
+        ret = filesystem_follow_links(fs, t, p, 0, &t);
     }
     if ((ret == 0) && entry) {
         *entry = t;
@@ -1263,9 +1307,9 @@ int filesystem_resolve_sstring_follow(filesystem *fs, tuple cwd, sstring f, tupl
     return ret;
 }
 
-#define SYMLINK_HOPS_MAX    8
+#define SYMLINK_HOPS_MAX    40
 
-int filesystem_follow_links(filesystem *fs, tuple link, tuple parent,
+int filesystem_follow_links(filesystem *fs, tuple link, tuple parent, int hop_count,
                             tuple *target)
 {
     if (!is_symlink(link)) {
@@ -1273,24 +1317,20 @@ int filesystem_follow_links(filesystem *fs, tuple link, tuple parent,
     }
 
     tuple target_t;
-    int hop_count = 0;
     while (true) {
         buffer target_b = linktarget(link);
         if (!target_b) {
             *target = link;
             return 0;
         }
+        if (hop_count++ == SYMLINK_HOPS_MAX)
+            return -ELOOP;
         filesystem prev = *fs;
-        int ret = filesystem_resolve_sstring(fs, parent, buffer_to_sstring(target_b), &target_t,
-                &parent);
+        int ret = filesystem_resolve_internal(fs, parent, buffer_to_sstring(target_b),
+                                              &target_t, &parent, hop_count);
         filesystem_release(prev);
         if (ret) {
             return ret;
-        }
-        if (is_symlink(target_t)) {
-            if (hop_count++ == SYMLINK_HOPS_MAX) {
-                return -ELOOP;
-            }
         }
         link = target_t;
     }

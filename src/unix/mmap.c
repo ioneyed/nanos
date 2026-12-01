@@ -216,7 +216,9 @@ static void demand_page_major_fault(context ctx)
 closure_func_basic(thunk, void, pending_fault_anonymous)
 {
     pending_fault pf = struct_from_closure(pending_fault, async_handler);
-    pf->page_kvirt = mem_alloc(mmap_info.virtual_backed, PAGESIZE, 0);
+    void *kvirt = mem_alloc(mmap_info.virtual_backed, PAGESIZE, 0);
+    pf->page_kvirt = (kvirt != INVALID_ADDRESS) ? irangel(u64_from_pointer(kvirt), PAGESIZE) :
+                                                  irange(0, 0);
     thunk complete = (thunk)&pf->complete;
     apply(complete);
 }
@@ -224,7 +226,8 @@ closure_func_basic(thunk, void, pending_fault_anonymous)
 static status demand_anonymous_page(process p, context ctx, u64 vaddr, vmap vm, pending_fault *pf)
 {
     pageflags flags = pageflags_from_vmflags(vm->flags);
-    void *kvirt = *pf ? (*pf)->page_kvirt : INVALID_ADDRESS;
+    void *kvirt = (*pf && (range_span((*pf)->page_kvirt) != 0)) ?
+                  pointer_from_u64((*pf)->page_kvirt.start) : INVALID_ADDRESS;
     if (new_zeroed_pages(vaddr, vm, flags, kvirt))
         return STATUS_OK;
     else if (*pf)
@@ -238,35 +241,61 @@ static status demand_anonymous_page(process p, context ctx, u64 vaddr, vmap vm, 
     return STATUS_OK;
 }
 
-static status mmap_filebacked_page(vmap vm, u64 page_addr, pageflags flags, void *kvirt)
+/* kvirt may cover more than one page: nothing is mapped if any of them is mapped already */
+static status mmap_filebacked_page(vmap vm, u64 page_addr, pageflags flags, range kvirt)
 {
+    u64 len = range_span(kvirt);
+    page_addr &= ~(len - 1);
     u64 vmap_offset = page_addr - vm->node.r.start;
-    boolean pagecache_map;
+    boolean pagecache_map = true;
+    void *kv = pointer_from_u64(kvirt.start);
     pagetable_lock();
-    u64 p = __physical_from_virtual_locked(pointer_from_u64(page_addr));
-    if (p == INVALID_PHYSICAL) {
-        pagecache_map = true;
-        p = physical_from_virtual(kvirt);
+    for (u64 off = 0; off < len; off += PAGESIZE)
+        if (__physical_from_virtual_locked(pointer_from_u64(page_addr + off)) != INVALID_PHYSICAL) {
+            /* The mapping must have been done in parallel by another CPU. */
+            pagecache_map = false;
+            break;
+        }
+    if (pagecache_map) {
         if (vm->flags & VMAP_FLAG_TAIL_BSS) {
             u64 bss_offset = vm->bss_offset;
-            if (point_in_range(irangel(vmap_offset, PAGESIZE), bss_offset)) {
+            if (point_in_range(irangel(vmap_offset, len), bss_offset)) {
                 u64 bss_start = bss_offset - vmap_offset;
-                zero(kvirt + bss_start, PAGESIZE - bss_start);
+                zero(kv + bss_start, len - bss_start);
             }
         }
-        map_nolock(page_addr, p, PAGESIZE, flags);
-    } else {
-        /* The mapping must have been done in parallel by another CPU. */
-        pagecache_map = false;
+        map_nolock(page_addr, physical_from_virtual(kv), len, flags);
     }
     pagetable_unlock();
     if (!pagecache_map)
-        pagecache_release_page(vm->cache_node, vm->node_offset + vmap_offset);
+        for (u64 off = 0; off < len; off += PAGESIZE)
+            pagecache_release_page(vm->cache_node, vm->node_offset + vmap_offset + off);
     return STATUS_OK;
 }
 
+/* The largest aligned window of a shared mapping that lies within both the mapping and the file */
+static u64 filebacked_page_size(vmap vm, u64 page_addr, u64 node_offset, u64 padlen,
+                                boolean shared)
+{
+    if (!shared || (vm->flags & VMAP_FLAG_TAIL_BSS))
+        return PAGESIZE;
+    u64 size = PAGESIZE;
+    u64 max_size = mmap_info.thp_max_size;
+    while (size < max_size) {
+        u64 next = size << 1;
+        u64 addr = page_addr & ~(next - 1);
+        u64 offset = node_offset & ~(next - 1);
+        if (((page_addr - addr) != (node_offset - offset)) ||
+            (addr < vm->node.r.start) || (addr + next > vm->node.r.end) ||
+            (offset + next > padlen))
+            break;
+        size = next;
+    }
+    return size;
+}
+
 closure_func_basic(pagecache_page_handler, void, pending_fault_page_handler,
-                   void *kvirt)
+                   range kvirt)
 {
     pending_fault pf = struct_from_closure(pending_fault, filebacked.demand_file_page);
     pf->page_kvirt = kvirt;
@@ -280,8 +309,8 @@ closure_func_basic(thunk, void, pending_fault_filebacked)
     pagecache_page_handler h = init_closure_func(&pf->filebacked.demand_file_page,
                                                  pagecache_page_handler,
                                                  pending_fault_page_handler);
-    pagecache_get_page(pf->filebacked.pn, pf->filebacked.node_offset, pf->filebacked.private_page,
-                       h);
+    pagecache_get_page(pf->filebacked.pn, pf->filebacked.node_offset, pf->filebacked.size,
+                       pf->filebacked.private_page, h);
 }
 
 static status demand_filebacked_page(process p, context ctx, u64 vaddr, vmap vm, pending_fault *pf)
@@ -306,11 +335,11 @@ static status demand_filebacked_page(process p, context ctx, u64 vaddr, vmap vm,
         return timm("result", "out of range page");
     }
 
-    void *kvirt;
+    range kvirt;
     status s;
     if (!*pf) {
         kvirt = pagecache_get_page_if_filled(pn, node_offset, private_page);
-        if (kvirt != INVALID_ADDRESS)
+        if (range_span(kvirt) != 0)
             return mmap_filebacked_page(vm, page_addr, flags, kvirt);
         pending_fault new_pf = new_pending_fault_locked(p, ctx, vaddr);
         if (new_pf != INVALID_ADDRESS) {
@@ -320,6 +349,8 @@ static status demand_filebacked_page(process p, context ctx, u64 vaddr, vmap vm,
             new_pf->filebacked.node_offset = node_offset;
             init_closure_func(&new_pf->async_handler, thunk, pending_fault_filebacked);
             new_pf->filebacked.private_page = private_page;
+            new_pf->filebacked.size = filebacked_page_size(vm, page_addr, node_offset, padlen,
+                                                           shared && !private_page);
         }
         *pf = new_pf;
         return STATUS_OK;
@@ -327,7 +358,7 @@ static status demand_filebacked_page(process p, context ctx, u64 vaddr, vmap vm,
     if (((*pf)->filebacked.pn != pn) || ((*pf)->filebacked.node_offset != node_offset))
         return STATUS_OK;
     kvirt = (*pf)->page_kvirt;
-    if (kvirt == INVALID_ADDRESS)
+    if (range_span(kvirt) == 0)
         s = timm_oom;
     else
         s = mmap_filebacked_page(vm, page_addr, flags, kvirt);
@@ -361,6 +392,9 @@ static status demand_page_internal(process p, context ctx, u64 vaddr, vmap vm, p
             anonymous = false;
             break;
         default:
+            if (!vm->fault)
+                return timm("result", "no fault handler for vaddr 0x%lx, flags 0x%x",
+                            vaddr, vm->flags);
             return vm->fault(p, ctx, vaddr, vm, pf);
         }
     } else if (vm->flags & VMAP_FLAG_PROG) {
@@ -1028,7 +1062,7 @@ static sysreturn vmap_update_protections_locked(heap h, rangemap pvmap, range q,
     assert(range_span(q) > 0);
 
     vmap_debug("%s: q %R newflags 0x%x\n", func_ss, q, newflags);
-    if (!validate_user_memory(pointer_from_u64(q.start), range_span(q), false) ||
+    if (!memory_is_user(pointer_from_u64(q.start), range_span(q)) ||
         (rangemap_range_find_gaps(pvmap, q,
                                   stack_closure_func(range_handler, vmap_update_protections_gap))
          == RM_ABORT))
@@ -1129,7 +1163,7 @@ closure_function(3, 1, boolean, vmap_remove_intersection,
     return true;
 }
 
-static void vmap_unmap_page_range(process p, vmap k)
+static void vmap_unmap_page_range(process p, vmap k, boolean del_mappings)
 {
     range r = k->node.r;
     int type = k->flags & VMAP_MMAP_TYPE_MASK;
@@ -1139,7 +1173,7 @@ static void vmap_unmap_page_range(process p, vmap k)
         unmap_and_free_phys(r.start, len);
         break;
     case VMAP_MMAP_TYPE_FILEBACKED:
-        pagecache_node_unmap_pages(k->cache_node, r, k->node_offset);
+        pagecache_node_unmap_pages(k->cache_node, r, k->node_offset, del_mappings);
         break;
     case VMAP_MMAP_TYPE_CUSTOM:
         unmap(r.start, len);
@@ -1151,7 +1185,7 @@ closure_function(1, 1, boolean, vmap_unmap,
                  process, p,
                  vmap v)
 {
-    vmap_unmap_page_range(bound(p), v);
+    vmap_unmap_page_range(bound(p), v, true);
     return true;
 }
 
@@ -1183,7 +1217,7 @@ void truncate_file_maps(process p, fsfile f, u64 new_length)
         u64 node_offset = vm->node_offset + (v.start - n->r.start);
         pf_debug("%s: vmap %p, %R, delta 0x%lx, remove v %R, node_offset 0x%lx\n",
                  func_ss, vm, n->r, delta, v, node_offset);
-        pagecache_node_unmap_pages(pn, v, node_offset);
+        pagecache_node_unmap_pages(pn, v, node_offset, false);
     }
     vmap_unlock(p);
 }
@@ -1443,6 +1477,8 @@ sysreturn madvise(void *addr, s64 length, int advice)
         return -EINVAL;
     u32 clear_mask = 0, set_mask = 0;
     switch (advice) {
+    case MADV_DONTNEED:
+        break;
     case MADV_HUGEPAGE:
         set_mask = VMAP_FLAG_THP;
         break;
@@ -1463,7 +1499,15 @@ sysreturn madvise(void *addr, s64 length, int advice)
     if (res == RM_MATCH) {
         while (range_span(q)) {
             vmap vm = (vmap)rangemap_lookup(vmaps, q.start);
-            vmap_update_flags_intersection(vmaps, q, clear_mask, set_mask, vm);
+            if (advice == MADV_DONTNEED) {
+                range ri = range_intersection(q, vm->node.r);
+                struct vmap k;
+                alter_vmap_key(&k, vm, vm->flags, ri.start - vm->node.r.start);
+                k.node.r = ri;
+                vmap_unmap_page_range(p, &k, false);
+            } else {
+                vmap_update_flags_intersection(vmaps, q, clear_mask, set_mask, vm);
+            }
             q.start = MIN(q.end, vm->node.r.end);
         }
         rv = 0;
@@ -1555,7 +1599,7 @@ boolean fault_in_user_memory(const void *buf, bytes length, boolean writable)
         if (!validate_user_memory_permissions(current->p, buf, length, VMAP_FLAG_WRITABLE, 0))
             return false;
     } else {
-        if (!validate_user_memory(buf, length, false))
+        if (!memory_is_user(buf, length))
             return false;
     }
 

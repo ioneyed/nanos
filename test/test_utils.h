@@ -5,6 +5,7 @@
 #include <stdlib.h>
 
 #define FAULT_ADDR  ((void *)0xBADF0000)
+#define FAULT_ADDR1 ((void *)0xFFFFFFFFFFFF0000ull)
 
 #define test_assert(expr) do {                                                          \
     if (!(expr)) {                                                                      \
@@ -17,6 +18,12 @@
     fprintf(stderr, "Error at %s:%d: " msg "\n", __FILE__, __LINE__, ##__VA_ARGS__);    \
     exit(EXIT_FAILURE);                                                                 \
 } while (0)
+
+#define TEST_FUNC(name) {                               \
+    extern void test_##name(int argc, char *argv[]);    \
+    test_##name(argc, argv);                            \
+    printf(#name " test:\tOK\n");                     \
+}
 
 #define test_perror(msg, ...) do {                                                      \
     fprintf(stderr, "Error at %s:%d: " msg ": " , __FILE__, __LINE__, ##__VA_ARGS__);   \

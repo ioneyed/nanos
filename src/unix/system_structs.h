@@ -192,6 +192,7 @@ struct flock {
 #define MS_SYNC       4
 
 /* madvise */
+#define MADV_DONTNEED       4
 #define MADV_HUGEPAGE       14
 #define MADV_NOHUGEPAGE     15
 
@@ -864,6 +865,7 @@ struct io_uring_params {
 #define SO_ACCEPTCONN   30
 #define SO_PROTOCOL     38
 #define SO_DOMAIN       39
+#define SO_INCOMING_NAPI_ID 56
 
 #define IP_TOS              1
 #define IP_TTL              2

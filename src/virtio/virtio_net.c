@@ -43,6 +43,7 @@
 #include "lwip/dhcp.h"
 #include "lwip/inet_chksum.h"
 #include "lwip/timeouts.h"
+#include "net/net.h"
 #include "netif/ethernet.h"
 #include "virtio_internal.h"
 #include "virtio_mmio.h"
@@ -64,6 +65,7 @@
 typedef struct vnet_rx {
     virtqueue q;
     u32 seqno;
+    u16 idx;
     struct virtio_net_hdr_mrg_rxbuf *hdr;
 } *vnet_rx;
 
@@ -115,14 +117,16 @@ static err_t low_level_output(struct netif *netif, struct pbuf *p)
     vnet vn = netif->state;
 
     virtqueue txq = vn->txq_map[current_cpu()->id];
-    vqmsg m = allocate_vqmsg(txq);
+    vqmsg m = allocate_vqmsg(txq, 2);
     assert(m != INVALID_ADDRESS);
     vqmsg_push(txq, m, vn->empty_phys, vn->net_header_len, false);
 
-    pbuf_ref(p);
-
     for (struct pbuf * q = p; q != NULL; q = q->next)
-        vqmsg_push(txq, m, physical_from_virtual(q->payload), q->len, false);
+        if (!vqmsg_push(txq, m, physical_from_virtual(q->payload), q->len, false)) {
+            deallocate_vqmsg(txq, m);
+            return ERR_MEM;
+        }
+    pbuf_ref(p);
 
     vqmsg_commit(txq, m, closure((heap)vn->txhandlers, tx_complete, p));
     
@@ -144,20 +148,20 @@ static err_t low_level_output(struct netif *netif, struct pbuf *p)
 static vqmsg vnet_rxq_push(vnet vn, xpbuf x, int *desc_count)
 {
     virtqueue rxq = x->rx->q;
-    vqmsg m = allocate_vqmsg(rxq);
+    boolean modern = vtdev_is_modern(vn->dev) || (vn->dev->features & VIRTIO_F_ANY_LAYOUT);
+    *desc_count = modern ? 1 : 2;
+    vqmsg m = allocate_vqmsg(rxq, *desc_count);
     if (m == INVALID_ADDRESS)
         return m;
     int rxbuflen = vn->rxbuflen;
     pbuf_alloced_custom(PBUF_RAW, rxbuflen, PBUF_REF, &x->p, x + 1, rxbuflen);
     u64 phys = physical_from_virtual(x + 1);
-    if (vtdev_is_modern(vn->dev) || (vn->dev->features & VIRTIO_F_ANY_LAYOUT)) {
+    if (modern) {
         vqmsg_push(rxq, m, phys, rxbuflen, true);
-        *desc_count = 1;
     } else {
         int header_len = vn->net_header_len;
         vqmsg_push(rxq, m, phys, header_len, true);
         vqmsg_push(rxq, m, phys + header_len, rxbuflen - header_len, true);
-        *desc_count = 2;
     }
     return m;
 }
@@ -277,8 +281,10 @@ closure_func_basic(vqfinish, void, vnet_input,
             err = true;
         }
     }
-    if (!err)
+    if (!err) {
+        x->p.pbuf.napi_id = net_get_napi_id(vn->ndev.n.num, rx->idx);
         err = (vn->ndev.n.input(&x->p.pbuf, &vn->ndev.n) != ERR_OK);
+    }
   out:
     if (err)
         receive_buffer_release(&x->p.pbuf);
@@ -348,7 +354,7 @@ static boolean vnet_ctrl_cmd(vnet vn, u8 class, u8 cmd, void *data, u32 data_len
     if (command == INVALID_ADDRESS)
         return false;
     virtqueue vq = vn->ctl;
-    vqmsg m = allocate_vqmsg(vq);
+    vqmsg m = allocate_vqmsg(vq, 3);
     if (m == INVALID_ADDRESS) {
         deallocate(h, command, sizeof(*command));
         return false;
@@ -464,6 +470,7 @@ closure_func_basic(netif_dev_setup, boolean, virtio_net_setup,
         rx[i].q = vq;
         rx[i].seqno = 0;
         rx[i].hdr = 0;
+        rx[i].idx = i;
         rxq_entries += virtqueue_entries(vq);
         vq_index++;
         s = virtio_alloc_vq_aff(dev, ss("virtio net tx"), vq_index, cpu_affinity, &vq);

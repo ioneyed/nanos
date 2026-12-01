@@ -3,6 +3,7 @@ include ../../vars.mk
 # these are built for the target platform (Linux x86_64)
 DEBUG_STRIP=y
 PROGRAMS= \
+	accept_probe \
 	aio \
 	aslr \
 	dup \
@@ -33,7 +34,7 @@ PROGRAMS= \
 	sandbox \
 	sendfile \
 	shmem \
-	sigoverflow \
+	sigloop \
 	signal \
 	socketpair \
 	syslog \
@@ -48,6 +49,11 @@ PROGRAMS= \
 	webs \
 	write \
 	writev
+
+SRCS-accept_probe= \
+	$(CURDIR)/accept_probe.c \
+	$(SRCDIR)/unix_process/ssp.c
+LDFLAGS-accept_probe=	-static
 
 SRCS-aio= \
 	$(CURDIR)/aio.c \
@@ -140,6 +146,8 @@ LDFLAGS-ktest=		-static
 
 SRCS-mmap= \
 	$(CURDIR)/mmap.c \
+	$(CURDIR)/thp.c \
+	$(CURDIR)/vmap_flush.c \
 	$(SRCDIR)/unix_process/unix_process_runtime.c \
 	$(RUNTIME)
 LDFLAGS-mmap=		-static
@@ -190,12 +198,12 @@ SRCS-shmem= \
 	$(SRCDIR)/unix_process/ssp.c
 LDFLAGS-shmem=	-static
 
-SRCS-sigoverflow= \
-	$(CURDIR)/sigoverflow.c \
+SRCS-sigloop= \
+	$(CURDIR)/sigloop.c \
 	$(SRCDIR)/unix_process/unix_process_runtime.c \
 	$(RUNTIME)
-LDFLAGS-sigoverflow=	-static
-LIBS-sigoverflow=	-lpthread
+LDFLAGS-sigloop=	-static
+LIBS-sigloop=	-lpthread
 
 SRCS-signal= \
 	$(CURDIR)/signal.c \

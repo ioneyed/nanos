@@ -134,6 +134,7 @@ struct virtio_scsi_disk {
     u32 max_xfer_len;
     u64 capacity;
     u64 block_size;
+    boolean no_flush;
 };
 
 static void virtio_scsi_report_luns(virtio_scsi s, storage_attach a, u16 target);
@@ -204,7 +205,7 @@ static void virtio_scsi_enqueue_event(virtio_scsi s, virtio_scsi_event e, vqfini
         c = closure(s->v->virtio_dev.general, virtio_scsi_event_complete,
             s, e);
     virtqueue vq = s->eventq;
-    vqmsg m = allocate_vqmsg(vq);
+    vqmsg m = allocate_vqmsg(vq, 1);
     assert(m != INVALID_ADDRESS);
     vqmsg_push(vq, m, physical_from_virtual(e), sizeof(*e), true);
     vqmsg_commit(vq, m, c);
@@ -256,7 +257,7 @@ static void virtio_scsi_enqueue_request(virtio_scsi s, virtio_scsi_request r,
     vqfinish f = closure(s->v->virtio_dev.general, virtio_scsi_request_complete,
         c, s, r, r_phys);
     virtqueue vq = s->requestq;
-    vqmsg m = allocate_vqmsg(vq);
+    vqmsg m = allocate_vqmsg(vq, 3);
     assert(m != INVALID_ADDRESS);
 
     vqmsg_push(vq, m, r_phys + offsetof(virtio_scsi_request, req), sizeof(r->req), false);
@@ -320,8 +321,12 @@ static void virtio_scsi_io_commit(virtio_scsi s, virtqueue vq, vqmsg msg, boolea
                                   virtio_scsi_request r, u64 r_phys, status_handler completion)
 {
     heap h = s->v->virtio_dev.general;
-    if (write)
-        vqmsg_push(vq, msg, r_phys + offsetof(virtio_scsi_request, resp), sizeof(r->resp), true);
+    if (write &&
+        !vqmsg_push(vq, msg, r_phys + offsetof(virtio_scsi_request, resp), sizeof(r->resp), true)) {
+        deallocate_vqmsg(vq, msg);
+        apply(completion, timm_oom);
+        return;
+    }
     vsr_complete c = closure(h, virtio_scsi_io_done, completion);
     assert(c != INVALID_ADDRESS);
     vqfinish f = closure(h, virtio_scsi_request_complete, c, s, r, r_phys);
@@ -349,7 +354,7 @@ static void virtio_scsi_io_sg(virtio_scsi_disk d, boolean write, sg_list sg, ran
                                           write ? SCSI_CMD_WRITE_16 : SCSI_CMD_READ_16, &r_phys);
             cdb = (struct scsi_cdb_readwrite_16 *)r->req.cdb;
             cdb->addr = htobe64(blocks.start);
-            msg = allocate_vqmsg(vq);
+            msg = allocate_vqmsg(vq, 3);
             assert(msg != INVALID_ADDRESS);
             vqmsg_push(vq, msg, r_phys + offsetof(virtio_scsi_request, req), sizeof(r->req), false);
             if (!write)
@@ -364,7 +369,13 @@ static void virtio_scsi_io_sg(virtio_scsi_disk d, boolean write, sg_list sg, ran
         length = MIN(range_span(blocks) * d->block_size, length);
         if (d->max_xfer_len)
             length = MIN((d->max_xfer_len - req_blocks) * d->block_size, length);
-        vqmsg_push(vq, msg, physical_from_virtual(sgb->buf + sgb->offset), length, !write);
+        if (!vqmsg_push(vq, msg, physical_from_virtual(sgb->buf + sgb->offset), length, !write)) {
+            deallocate_vqmsg(vq, msg);
+            if (m)
+                sh = apply_merge(m);
+            apply(sh, timm_oom);
+            return;
+        }
         sg_consume(sg, length);
         desc_blocks = length / d->block_size;
         req_blocks += desc_blocks;
@@ -393,6 +404,11 @@ static void virtio_scsi_flush(virtio_scsi_disk d, status_handler sh)
 {
     virtio_scsi s = d->scsi;
     u64 r_phys;
+
+    if (d->no_flush) {
+        async_apply_status_handler(sh, STATUS_OK);
+        return;
+    }
     virtio_scsi_request r = virtio_scsi_alloc_request(s, d->target, d->lun,
                                                       SCSI_CMD_SYNCHRONIZE_CACHE_10,
                                                       &r_phys);
@@ -446,6 +462,51 @@ closure_function(3, 0, void, virtio_scsi_init_done,
     closure_finish();
 }
 
+/* Look for the caching mode page in the MODE SENSE response. Returns whether the device has its
+   write cache enabled; when the page cannot be read, assume it is, so that flushes are still sent. */
+static boolean virtio_scsi_write_cache_enabled(virtio_scsi_request r)
+{
+    struct virtio_scsi_resp_cmd *resp = &r->resp;
+    if (resp->response != VIRTIO_SCSI_S_OK || resp->status != SCSI_STATUS_OK)
+        return true;
+    struct scsi_res_mode_sense_10 *res = (struct scsi_res_mode_sense_10 *)r->data;
+    u32 avail = r->alloc_len - MIN(resp->residual, r->alloc_len);
+    if (avail < sizeof(*res))
+        return true;
+    avail = MIN(be16toh(res->data_length) + sizeof(res->data_length), avail);
+    u32 offset = sizeof(*res) + be16toh(res->block_desc_length);
+    while (offset + sizeof(struct scsi_mode_page_caching) <= avail) {
+        struct scsi_mode_page_caching *page = (struct scsi_mode_page_caching *)(r->data + offset);
+        if (page->page_code & SMP_SPF) {
+            /* subpage format: page code, subpage code, 2-byte length */
+            if (offset + 4 > avail)
+                break;
+            offset += 4 + (((u32)r->data[offset + 2] << 8) | r->data[offset + 3]);
+            continue;
+        }
+        if ((page->page_code & SMP_PAGE_CODE_MASK) == SMS_PAGE_CACHING)
+            return (page->flags & SMC_WCE) != 0;
+        offset += 2 + page->page_length;
+    }
+    return true;
+}
+
+closure_function(3, 2, void, virtio_scsi_mode_sense_done,
+                 virtio_scsi_disk, d, int, attach_id, storage_attach, a,
+                 virtio_scsi s, virtio_scsi_request r)
+{
+    virtio_scsi_disk d = bound(d);
+    d->no_flush = !virtio_scsi_write_cache_enabled(r);
+    if (d->no_flush)
+        msg_info("target %d lun %d has no write cache, flushes disabled",
+                d->target, d->lun);
+    virtio_scsi_debug("%s: target %d, lun %d, no flush %d\n", func_ss, d->target, d->lun,
+                      d->no_flush);
+    async_apply(closure(s->v->virtio_dev.general, virtio_scsi_init_done,
+                        d, bound(attach_id), bound(a)));
+    closure_finish();
+}
+
 closure_function(5, 2, void, virtio_scsi_read_capacity_done,
                  storage_attach, a, u16, target, u16, lun, int, attach_id, u32, max_xfer_len,
                  virtio_scsi s, virtio_scsi_request r)
@@ -487,8 +548,17 @@ closure_function(5, 2, void, virtio_scsi_read_capacity_done,
     virtio_scsi_debug("%s: target %d, lun %d, block size 0x%lx, capacity 0x%lx\n",
                       func_ss, target, lun, d->block_size, d->capacity);
 
-    async_apply(closure(s->v->virtio_dev.general, virtio_scsi_init_done,
-                        d, bound(attach_id), bound(a)));
+    /* Find out whether the device has a volatile write cache, i.e. whether flushes are needed */
+    u64 r_phys;
+    r = virtio_scsi_alloc_request(s, target, lun, SCSI_CMD_MODE_SENSE_10, &r_phys);
+    struct scsi_cdb_mode_sense_10 *cdb = (struct scsi_cdb_mode_sense_10 *)r->req.cdb;
+    cdb->byte2 = SMS_DBD;
+    cdb->page_code = SMS_PAGE_CACHING;
+    cdb->length = htobe16(r->alloc_len);
+    cdb->control = 0;
+    virtio_scsi_enqueue_request(s, r, r_phys, r->data, r->alloc_len,
+                                closure(s->v->virtio_dev.general, virtio_scsi_mode_sense_done,
+                                        d, bound(attach_id), bound(a)));
   out:
     closure_finish();
 }
